@@ -1,0 +1,297 @@
+<?php
+// Security configurations
+ini_set('session.cookie_httponly', 1);
+ini_set('session.cookie_secure', 0); // Set to 1 if using HTTPS
+ini_set('session.cookie_samesite', 'Strict');
+ini_set('session.use_strict_mode', 1);
+ini_set('session.gc_maxlifetime', 1800); // 30 minutes
+
+// Start session with security settings
+session_start([
+    'cookie_lifetime' => 1800,
+    'cookie_httponly' => true,
+    'cookie_secure' => false, // Set to true if using HTTPS
+    'cookie_samesite' => 'Strict',
+    'use_strict_mode' => true,
+    'use_only_cookies' => true,
+    'use_trans_sid' => false,
+    'sid_length' => 48,
+    'sid_bits_per_character' => 6,
+    'gc_maxlifetime' => 1800
+]);
+
+// Session security functions
+function regenerateSessionId() {
+    if (session_status() === PHP_SESSION_ACTIVE) {
+        session_regenerate_id(true);
+        $_SESSION['last_regeneration'] = time();
+    }
+}
+
+function validateSession() {
+    // Check if session needs regeneration (every 5 minutes)
+    if (!isset($_SESSION['last_regeneration'])) {
+        regenerateSessionId();
+    } elseif (time() - $_SESSION['last_regeneration'] > 300) {
+        regenerateSessionId();
+    }
+    
+    // Check session expiration
+    if (isset($_SESSION['last_activity']) && (time() - $_SESSION['last_activity'] > 1800)) {
+        session_unset();
+        session_destroy();
+        header("Location: index.php?error=session_expired");
+        exit;
+    }
+    $_SESSION['last_activity'] = time();
+    
+    // Validate IP address (optional, can cause issues with dynamic IPs)
+    if (isset($_SESSION['ip_address']) && $_SESSION['ip_address'] !== getUserIP()) {
+        session_unset();
+        session_destroy();
+        header("Location: index.php?error=security_violation");
+        exit;
+    }
+}
+
+function getUserIP() {
+    if (!empty($_SERVER['HTTP_CLIENT_IP'])) {
+        return $_SERVER['HTTP_CLIENT_IP'];
+    } elseif (!empty($_SERVER['HTTP_X_FORWARDED_FOR'])) {
+        return explode(',', $_SERVER['HTTP_X_FORWARDED_FOR'])[0];
+    } else {
+        return $_SERVER['REMOTE_ADDR'];
+    }
+}
+
+// Database configuration
+$host = "localhost";
+$user = "root";
+$pass = "";
+$dbname = "sia_dummy";
+
+$koneksi = new mysqli($host, $user, $pass, $dbname);
+
+if ($koneksi->connect_error) {
+    die("Koneksi gagal: " . $koneksi->connect_error);
+}
+
+// Set charset to prevent SQL injection via charset confusion
+$koneksi->set_charset("utf8mb4");
+
+// Rate limiting functions
+class RateLimiter {
+    private $db;
+    
+    public function __construct($database) {
+        $this->db = $database;
+    }
+    
+    public function isBlocked($ip) {
+        $stmt = $this->db->prepare("SELECT blocked_until FROM rate_limiting WHERE ip_address = ? AND blocked_until > NOW()");
+        $stmt->bind_param("s", $ip);
+        $stmt->execute();
+        $result = $stmt->get_result();
+        return $result->num_rows > 0;
+    }
+    
+    public function recordAttempt($ip, $success = false) {
+        $this->cleanOldAttempts();
+        
+        if ($success) {
+            // Reset attempts on successful login
+            $stmt = $this->db->prepare("DELETE FROM rate_limiting WHERE ip_address = ?");
+            $stmt->bind_param("s", $ip);
+            $stmt->execute();
+            return true;
+        }
+        
+        // Check current attempts
+        $stmt = $this->db->prepare("SELECT attempts FROM rate_limiting WHERE ip_address = ? AND last_attempt > DATE_SUB(NOW(), INTERVAL 15 MINUTE)");
+        $stmt->bind_param("s", $ip);
+        $stmt->execute();
+        $result = $stmt->get_result();
+        
+        if ($result->num_rows > 0) {
+            $row = $result->fetch_assoc();
+            $attempts = $row['attempts'] + 1;
+            
+            $blocked_until = null;
+            if ($attempts >= 5) {
+                $blocked_until = date('Y-m-d H:i:s', time() + 900); // Block for 15 minutes
+            }
+            
+            $stmt = $this->db->prepare("UPDATE rate_limiting SET attempts = ?, last_attempt = NOW(), blocked_until = ? WHERE ip_address = ?");
+            $stmt->bind_param("iss", $attempts, $blocked_until, $ip);
+            $stmt->execute();
+        } else {
+            $stmt = $this->db->prepare("INSERT INTO rate_limiting (ip_address, attempts, last_attempt) VALUES (?, 1, NOW()) ON DUPLICATE KEY UPDATE attempts = 1, last_attempt = NOW(), blocked_until = NULL");
+            $stmt->bind_param("s", $ip);
+            $stmt->execute();
+        }
+        
+        return false;
+    }
+    
+    private function cleanOldAttempts() {
+        $this->db->query("DELETE FROM rate_limiting WHERE last_attempt < DATE_SUB(NOW(), INTERVAL 1 HOUR)");
+    }
+}
+
+$rateLimiter = new RateLimiter($koneksi);
+
+// Two-factor authentication functions
+function generateTwoFactorSecret($length = 32) {
+    return bin2hex(random_bytes($length / 2));
+}
+
+function generateTwoFactorCode($secret, $time = null) {
+    if ($time === null) {
+        $time = floor(time() / 30);
+    }
+    $hash = hash_hmac('sha1', pack('N*', 0) . pack('N*', $time), $secret, true);
+    $offset = ord($hash[19]) & 0xf;
+    $code = (
+        ((ord($hash[$offset+0]) & 0x7f) << 24) |
+        ((ord($hash[$offset+1]) & 0xff) << 16) |
+        ((ord($hash[$offset+2]) & 0xff) << 8) |
+        (ord($hash[$offset+3]) & 0xff)
+    ) % 1000000;
+    return sprintf('%06d', $code);
+}
+
+function verifyTwoFactorCode($secret, $code, $window = 1) {
+    $time = floor(time() / 30);
+    for ($i = -$window; $i <= $window; $i++) {
+        $test_time = $time + $i;
+        if (generateTwoFactorCode($secret, $test_time) === $code) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Generate secure 2FA access link
+function generate2FAAccessLink() {
+    global $koneksi;
+    
+    // Clean up expired tokens first
+    $stmt = $koneksi->prepare("DELETE FROM two_factor_access_tokens WHERE expires_at < NOW()");
+    $stmt->execute();
+    
+    // Get user info
+    $user_id = '';
+    $user_type = '';
+    
+    if (isset($_SESSION['username'])) {
+        $user_id = $_SESSION['username'];
+        $user_type = 'admin';
+    } elseif (isset($_SESSION['nim'])) {
+        $user_id = $_SESSION['nim'];
+        $user_type = 'mahasiswa';
+    } elseif (isset($_SESSION['temp_user']) && isset($_SESSION['temp_user_type'])) {
+        // Handle temporary session during 2FA login process
+        $temp_user = $_SESSION['temp_user'];
+        $temp_user_type = $_SESSION['temp_user_type'];
+        $user_id = $temp_user[$temp_user_type === 'admin' ? 'username' : 'nim'];
+        $user_type = $temp_user_type;
+    } else {
+        return "#"; // Invalid session
+    }
+    
+    // Generate new token if needed or if current one is expired
+    if (!isset($_SESSION['2fa_access_token']) || 
+        !isset($_SESSION['2fa_token_created']) || 
+        (time() - $_SESSION['2fa_token_created']) > 300) {
+        
+        $new_token = bin2hex(random_bytes(32));
+        $session_id = session_id();
+        $ip_address = getUserIP();
+        $user_agent = $_SERVER['HTTP_USER_AGENT'] ?? '';
+        $expires_at = date('Y-m-d H:i:s', time() + 300); // 5 minutes
+        
+        // Deactivate old tokens for this user
+        $stmt = $koneksi->prepare("UPDATE two_factor_access_tokens SET is_active = FALSE WHERE user_id = ? AND user_type = ?");
+        $stmt->bind_param("ss", $user_id, $user_type);
+        $stmt->execute();
+        
+        // Insert new token
+        $stmt = $koneksi->prepare("INSERT INTO two_factor_access_tokens (user_id, user_type, session_id, access_token, ip_address, user_agent, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)");
+        $stmt->bind_param("sssssss", $user_id, $user_type, $session_id, $new_token, $ip_address, $user_agent, $expires_at);
+        $stmt->execute();
+        
+        $_SESSION['2fa_access_token'] = $new_token;
+        $_SESSION['2fa_token_created'] = time();
+    }
+    
+    return "view_2fa_code.php?token=" . $_SESSION['2fa_access_token'];
+}
+
+// Security logging function
+function logSecurityEvent($user_id, $user_type, $status, $failure_reason = null) {
+    global $koneksi;
+    $ip = getUserIP();
+    $user_agent = $_SERVER['HTTP_USER_AGENT'] ?? '';
+    
+    $stmt = $koneksi->prepare("INSERT INTO login_logs (user_id, user_type, ip_address, user_agent, login_status, failure_reason) VALUES (?, ?, ?, ?, ?, ?)");
+    $stmt->bind_param("ssssss", $user_id, $user_type, $ip, $user_agent, $status, $failure_reason);
+    $stmt->execute();
+}
+
+// CSRF Protection
+function generateCSRFToken() {
+    if (!isset($_SESSION['csrf_token'])) {
+        $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
+    }
+    return $_SESSION['csrf_token'];
+}
+
+function validateCSRFToken($token) {
+    return isset($_SESSION['csrf_token']) && hash_equals($_SESSION['csrf_token'], $token);
+}
+
+// hCaptcha verification function
+function verifyHCaptcha($response) {
+    $secret_key = 'ES_be8ec183da3945748586fee278c53c7b';
+    $verify_url = 'https://hcaptcha.com/siteverify';
+    
+    $data = array(
+        'secret' => $secret_key,
+        'response' => $response,
+        'remoteip' => getUserIP()
+    );
+    
+    $options = array(
+        'http' => array(
+            'header' => "Content-type: application/x-www-form-urlencoded\r\n",
+            'method' => 'POST',
+            'content' => http_build_query($data)
+        )
+    );
+    
+    $context = stream_context_create($options);
+    $result = file_get_contents($verify_url, false, $context);
+    
+    if ($result === FALSE) {
+        return false;
+    }
+    
+    $response_data = json_decode($result, true);
+    return isset($response_data['success']) && $response_data['success'] === true;
+}
+
+// Clean up expired 2FA tokens
+function cleanup2FATokens() {
+    global $koneksi;
+    $stmt = $koneksi->prepare("DELETE FROM two_factor_access_tokens WHERE expires_at < NOW() OR is_active = FALSE");
+    $stmt->execute();
+}
+
+// Call cleanup on every page load (with random chance to avoid performance issues)
+if (mt_rand(1, 100) <= 5) { // 5% chance
+    cleanup2FATokens();
+}
+
+// Initialize XSS monitoring system
+include_once 'xss_monitoring_config.php';
+?>
